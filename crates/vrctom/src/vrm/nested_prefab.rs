@@ -1901,8 +1901,14 @@ fn build_local_hierarchy_and_renderers(
             ));
         };
 
-        // 材質スロットを解決する。
-        let slot_count = owner.materials.len();
+        let data = sub_fbx.mesh_data(fbx_mesh.id).map_err(wrap_fbx_error)?;
+        // 材質スロットを解決する。Unityのインポートと同じく、面が使うスロットだけを残す。
+        let used_slots = mesh::used_material_slot_indices(fbx_mesh, &data, owner.materials.len())?;
+        let slot_count = if owner.materials.is_empty() {
+            0
+        } else {
+            used_slots.len()
+        };
         if base_materials.len() != slot_count {
             return Err(VrmError::new(
                 VrmErrorKind::InvalidPrefab,
@@ -1961,7 +1967,6 @@ fn build_local_hierarchy_and_renderers(
             }
             out
         })?;
-        let data = sub_fbx.mesh_data(fbx_mesh.id).map_err(wrap_fbx_error)?;
 
         let skin_idx_opt = sub_fbx
             .skins()
@@ -2532,16 +2537,22 @@ fn expand_fbx_instance(
             continue;
         }
 
-        // 材質スロット解決。
-        let slot_count = owner.materials.len();
-        let mut slot_names = Vec::with_capacity(slot_count);
-        for id in &owner.materials {
-            let mat = sub_fbx.material(*id).ok_or_else(|| {
-                VrmError::new(VrmErrorKind::InvalidStructure, "材質スロットの材質がない")
-                    .with_object(owner.id)
-            })?;
-            slot_names.push(mat.name.as_str());
+        let data = sub_fbx.mesh_data(fbx_mesh.id).map_err(wrap_fbx_error)?;
+        // 材質スロット解決。Unityのインポートと同じく、面が使うスロットだけを残す。
+        let used_slots = mesh::used_material_slot_indices(fbx_mesh, &data, owner.materials.len())?;
+        let mut slot_names = Vec::new();
+        if !owner.materials.is_empty() {
+            slot_names.reserve(used_slots.len());
+            for &slot in &used_slots {
+                let id = owner.materials[slot as usize];
+                let mat = sub_fbx.material(id).ok_or_else(|| {
+                    VrmError::new(VrmErrorKind::InvalidStructure, "材質スロットの材質がない")
+                        .with_object(owner.id)
+                })?;
+                slot_names.push(mat.name.as_str());
+            }
         }
+        let slot_count = slot_names.len();
         let overflow = material_overrides
             .keys()
             .filter(|(m, _)| *m == owner_idx)
@@ -2585,7 +2596,6 @@ fn expand_fbx_instance(
             }
             out
         })?;
-        let data = sub_fbx.mesh_data(fbx_mesh.id).map_err(wrap_fbx_error)?;
 
         let mut vrm_mesh = if let Some(&skin_idx) = geometry_skin.get(&fbx_mesh.id.value()) {
             let skin = &sub_fbx.skins()[skin_idx];

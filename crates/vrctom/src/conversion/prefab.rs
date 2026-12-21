@@ -1443,6 +1443,15 @@ mod tests {
 
     /// 材質スロット付きのFBXを組み立てる。材質列は（ID、名前）である。
     fn 材質付きfbxを組み立てる(材質ら: &[(i64, &str)]) -> Vec<u8> {
+        面の材質番号付きfbxを組み立てる(材質ら, None)
+    }
+
+    /// 面の材質番号を指定できる材質スロット付きFBXを組み立てる。
+    /// `面の材質` が `None` の場合は材質層を持たない。
+    fn 面の材質番号付きfbxを組み立てる(
+        材質ら: &[(i64, &str)],
+        面の材質: Option<&[i32]>,
+    ) -> Vec<u8> {
         let mut objs: Vec<TNode> = 必須骨モデル列()
             .iter()
             .map(|(id, name, _)| {
@@ -1453,14 +1462,28 @@ mod tests {
         for (id, 名前) in 材質ら {
             objs.push(material_node(*id, 名前));
         }
-        objs.push(geometry(
-            100,
-            "Tri",
-            vec![
-                vertices_node(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-                pvi_node(&[0, 1, -3]),
-            ],
-        ));
+        let mut tri_children = vec![
+            vertices_node(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            pvi_node(&[0, 1, -3]),
+        ];
+        if let Some(values) = 面の材質 {
+            let mut mapping = Props::default();
+            mapping.s(b"ByPolygon");
+            let mut reference = Props::default();
+            reference.s(b"IndexToDirect");
+            let mut materials = Props::default();
+            materials.i_raw(values);
+            tri_children.push(TNode::branch(
+                b"LayerElementMaterial",
+                Props::default(),
+                vec![
+                    TNode::leaf(b"MappingInformationType", mapping),
+                    TNode::leaf(b"ReferenceInformationType", reference),
+                    TNode::leaf(b"Materials", materials),
+                ],
+            ));
+        }
+        objs.push(geometry(100, "Tri", tri_children));
         let mut pose_props = Props::default();
         pose_props.l(200);
         pose_props.s(b"Bind\x00\x01Pose");
@@ -1820,6 +1843,60 @@ mod tests {
             format!("{失敗}").contains("GUID"),
             "GUID不足が分かる文面である: {失敗}"
         );
+    }
+
+    #[test]
+    fn 直接記述でfbxの未使用材質スロットを落とした材質数と一致する() {
+        // FBXは3スロットを持つが、面が使うのは3番目だけである。
+        // UnityのPrefabは未使用スロットを落とした1件だけを持つため、その形で一致する。
+        use crate::unity::mesh_file_id;
+        let fbx_bytes = 面の材質番号付きfbxを組み立てる(
+            &[(300, "MatA"), (301, "MatB"), (302, "MatC")],
+            Some(&[2]),
+        );
+        let mesh = mesh_file_id("Owner");
+        let prefab_body = format!(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!1 &11\nGameObject:\n  m_ObjectHideFlags: 0\n  m_Name: Owner\n  \
+  m_Component:\n  - component: {{fileID: 21}}\n  - component: {{fileID: 31}}\n  \
+  m_Layer: 0\n  m_IsActive: 1\n\
+--- !u!4 &21\nTransform:\n  m_ObjectHideFlags: 0\n  m_GameObject: {{fileID: 11}}\n  \
+  m_LocalPosition: {{x: 0, y: 0, z: 0}}\n  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}\n  \
+  m_LocalScale: {{x: 1, y: 1, z: 1}}\n  m_Children: []\n  m_Father: {{fileID: 0}}\n\
+--- !u!137 &31\nSkinnedMeshRenderer:\n  m_ObjectHideFlags: 0\n  m_GameObject: {{fileID: 11}}\n  \
+  m_Enabled: 1\n  m_Materials:\n  - {{fileID: 2100000, guid: {MAT_GUID}, type: 2}}\n  \
+  m_Bones: []\n  m_RootBone: {{fileID: 0}}\n  \
+  m_Mesh: {{fileID: {mesh}, guid: {FBX_GUID}, type: 3}}\n"
+        );
+        let (index, 読み手) = 索引と読み手を作る(&[
+            ("Model.fbx", メタを作る(FBX_GUID), None),
+            (
+                "Avatar.prefab",
+                prefabメタを作る(AVATAR_GUID),
+                Some(prefab_body.into_bytes()),
+            ),
+            (
+                "Materials/Body.mat",
+                matメタを作る(MAT_GUID),
+                Some(検査材質を作る("体")),
+            ),
+        ]);
+        let 選択 = 変換選択を作る(PrefabExpressions::None, false, PrefabPhysics::None);
+        let (vrm_bytes, 報告) = convert_prefab(
+            &読み手,
+            &index,
+            "Assets/Avatar.prefab",
+            &fbx_bytes,
+            &FbxOptions::new(),
+            &VrmOptions::new(),
+            書き出し設定を作る(),
+            &選択,
+        )
+        .expect("未使用スロットを落とした材質数で一致する");
+        assert_eq!(&vrm_bytes[..4], b"glTF");
+        assert_eq!(報告.active_meshes, 1);
+        assert_eq!(報告.material_pool, 1);
+        assert_eq!(報告.materials, 1);
     }
 
     #[test]
