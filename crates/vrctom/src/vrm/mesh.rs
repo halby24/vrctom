@@ -4,7 +4,7 @@
 //! 材質番号ごとにプリミティブへ分ける。頂点は位置・法線・UVの組で統合し、
 //! スキンがある場合は制御点ごとに最大4件の重みを正規化して載せる。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::error::{VrmError, VrmErrorKind};
 use super::matrix;
@@ -64,6 +64,40 @@ pub(crate) struct SelectedMorphChannel<'a> {
     pub data: &'a crate::fbx::ShapeData,
 }
 
+/// 面が実際に使う材質スロットの元番号を昇順で返す。
+///
+/// UnityのFBXインポートは、面から参照されない材質スロットをサブメッシュから
+/// 落とし、使われているスロットだけを元の番号順に詰め直す。Prefabの
+/// レンダラが持つ材質配列も同じ詰め直し後の並びであるため、中間メッシュの
+/// 材質スロットとプリミティブの材質番号もこの並びへ合わせる。
+///
+/// 材質層が無い面は既定の0番スロットを使う。スロットが1つも無い場合は
+/// 0番だけを受け付ける。
+pub(crate) fn used_material_slot_indices(
+    mesh: &FbxMesh,
+    data: &MeshData,
+    slot_count: usize,
+) -> Result<Vec<u32>, VrmError> {
+    let mut used = BTreeSet::new();
+    for face in 0..data.polygon_corner_counts.len() {
+        let material = data.material_indices.get(face).copied().unwrap_or(0);
+        let out_of_range = if slot_count == 0 {
+            material != 0
+        } else {
+            (material as usize) >= slot_count
+        };
+        if out_of_range {
+            return Err(VrmError::new(
+                VrmErrorKind::InvalidStructure,
+                "材質番号がスロット範囲外である",
+            )
+            .with_object(mesh.id));
+        }
+        used.insert(material);
+    }
+    Ok(used.into_iter().collect())
+}
+
 /// メッシュ1件を変換する。
 ///
 /// `bind` は所有モデルのバインド世界行列に幾何変換を掛けた行列であり、頂点のベイクに使う。
@@ -117,8 +151,14 @@ pub(crate) fn convert_mesh(
     // 材質番号ごとの索引列。番号の昇順でプリミティブにする。
     let mut by_material: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
 
-    let mut corner_base = 0usize;
     let slot_count = owner.materials.len();
+    let used_slots = used_material_slot_indices(mesh, data, slot_count)?;
+    let compact_slot_at: HashMap<u32, usize> = used_slots
+        .iter()
+        .enumerate()
+        .map(|(compact, &original)| (original, compact))
+        .collect();
+    let mut corner_base = 0usize;
     for (face, &count) in data.polygon_corner_counts.iter().enumerate() {
         let count = count as usize;
         // 読み取り層でも3未満は拒否するが、直接渡された幾何に備えてここでも検査する。
@@ -129,19 +169,6 @@ pub(crate) fn convert_mesh(
             );
         }
         let material = data.material_indices.get(face).copied().unwrap_or(0);
-        // スロットが無い場合は材質番号0だけを受け付け、ある場合は範囲内を要求する。
-        let out_of_range = if slot_count == 0 {
-            material != 0
-        } else {
-            (material as usize) >= slot_count
-        };
-        if out_of_range {
-            return Err(VrmError::new(
-                VrmErrorKind::InvalidStructure,
-                "材質番号がスロット範囲外である",
-            )
-            .with_object(mesh.id));
-        }
         if count != 3 {
             non_triangles += 1;
         }
@@ -201,7 +228,9 @@ pub(crate) fn convert_mesh(
     let primitives = by_material
         .into_iter()
         .map(|(material, indices)| VrmPrimitive {
-            material: material as usize,
+            material: *compact_slot_at
+                .get(&material)
+                .expect("使用した材質番号は use 済みのスロット集合に含まれる"),
             indices,
         })
         .collect::<Vec<_>>();
@@ -231,18 +260,22 @@ pub(crate) fn convert_mesh(
         )?,
         _ => Vec::new(),
     };
-    let material_slots = owner
-        .materials
-        .iter()
-        .map(|id| {
-            file.material(*id)
-                .map(|material| material.name.clone())
-                .ok_or_else(|| {
-                    VrmError::new(VrmErrorKind::InvalidStructure, "材質スロットの材質がない")
-                        .with_object(owner.id)
-                })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let material_slots = if slot_count == 0 {
+        Vec::new()
+    } else {
+        used_slots
+            .iter()
+            .map(|&slot| {
+                let id = owner.materials[slot as usize];
+                file.material(id)
+                    .map(|material| material.name.clone())
+                    .ok_or_else(|| {
+                        VrmError::new(VrmErrorKind::InvalidStructure, "材質スロットの材質がない")
+                            .with_object(owner.id)
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
 
     Ok(MeshOutcome {
         mesh: VrmMesh {

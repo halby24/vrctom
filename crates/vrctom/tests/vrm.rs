@@ -1113,6 +1113,51 @@ fn 二つの材質の面は別プリミティブに分かれ番号順に並ぶ()
 }
 
 #[test]
+fn 面が使わない材質スロットは落として番号を詰める() {
+    // FBXには3スロット接続されていても、面が使うのは2番と0番だけである。
+    // Unityのインポートと同様に未使用の1番を落とし、元の番号順へ詰め直す。
+    let bytes = assemble(
+        None,
+        vec![
+            model(1, b"M\x00\x01Model", "Mesh"),
+            geometry(
+                2,
+                b"Two\x00\x01Geometry",
+                vec![
+                    vertices_node(&[
+                        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 2.0, 0.0, 0.0, 2.0, 1.0, 0.0,
+                        3.0, 0.0, 0.0,
+                    ]),
+                    pvi_node(&[0, 1, -3, 3, 4, -6]),
+                    material_layer(b"ByPolygon", b"IndexToDirect", &[2, 0]),
+                ],
+            ),
+            material(10, b"MatA\x00\x01Material"),
+            material(11, b"MatB\x00\x01Material"),
+            material(12, b"MatC\x00\x01Material"),
+            bind_pose(100, &[(1, bind_matrix(0.0, 0.0, 0.0))]),
+        ],
+        vec![
+            conn(1, 0),
+            conn(2, 1),
+            conn(10, 1),
+            conn(11, 1),
+            conn(12, 1),
+        ],
+    );
+    let parsed = FbxFile::parse(&bytes, &FbxOptions::new()).expect("3材質は読める");
+    let (model, _) = VrmModel::from_fbx(&parsed, &VrmOptions::new()).expect("変換できる");
+    let mesh = &model.meshes[0];
+    // 012 -> 02 へ詰め、プリミティブの番号も0・1へ写す。
+    assert_eq!(mesh.material_slots, vec!["MatA", "MatC"]);
+    assert_eq!(mesh.primitives.len(), 2);
+    assert_eq!(mesh.primitives[0].material, 0);
+    assert_eq!(mesh.primitives[0].indices, vec![3, 4, 5]);
+    assert_eq!(mesh.primitives[1].material, 1);
+    assert_eq!(mesh.primitives[1].indices, vec![0, 1, 2]);
+}
+
+#[test]
 fn 鏡像バインドでは巻き方向が反転する() {
     // Xを反転するバインド行列であり、行列式は負である。
     let mirrored = [
